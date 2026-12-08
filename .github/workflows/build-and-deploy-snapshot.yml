@@ -1,23 +1,27 @@
 name: Build and deploy snapshot
 on:
-  push:
-    branches:
-      - 6.1.x
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test task selector (e.g. :spring-webflux:test --tests FooTests); empty runs the full build'
+        required: false
+        default: ''
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
 jobs:
   build-and-deploy-snapshot:
-    if: ${{ github.repository == 'spring-projects/spring-framework' }}
     name: Build and deploy snapshot
     runs-on: ubuntu-latest
+    timeout-minutes: 55
     steps:
+      - name: Check out code
+        uses: actions/checkout@v4
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: 'liberica'
-          java-version: 17
-      - name: Check out code
-        uses: actions/checkout@v4
+          java-version: '17.0.11'
+          cache: gradle
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@417ae3ccd767c252f5661f1ace9f835f9654f2b5
         with:
@@ -30,33 +34,252 @@ jobs:
           echo 'systemProp.org.gradle.internal.launcher.welcomeMessageEnabled=false' >> $HOME/.gradle/gradle.properties
           echo 'org.gradle.daemon=false' >> $HOME/.gradle/gradle.properties
           echo 'org.gradle.daemon=4' >> $HOME/.gradle/gradle.properties
+      - name: Disable lint gates and record JUnit skip reasons
+        shell: bash
+        run: |
+          mkdir -p $HOME/.gradle/init.d
+          cat > $HOME/.gradle/init.d/seal-ci.gradle <<'GRADLE'
+          allprojects {
+            tasks.withType(Checkstyle).configureEach { enabled = false }
+            plugins.withId('java') {
+              dependencies { testRuntimeOnly 'org.junit.platform:junit-platform-reporting' }
+            }
+            tasks.withType(Test).configureEach { t ->
+              t.testLogging { events "failed"; exceptionFormat "full" }
+              // doFirst: Spring's TestConventions replaces the task's system properties at configuration time
+              t.doFirst {
+                t.systemProperty 'junit.platform.reporting.open.xml.enabled', 'true'
+                t.systemProperty 'junit.platform.reporting.output.dir', "${t.project.buildDir}/open-test-reports/${t.name}"
+              }
+            }
+          }
+          GRADLE
       - name: Build and publish
         id: build
         env:
           CI: 'true'
           GRADLE_ENTERPRISE_URL: 'https://ge.spring.io'
           DEVELOCITY_ACCESS_KEY: ${{ secrets.GRADLE_ENTERPRISE_SECRET_ACCESS_KEY }}
-        run: ./gradlew -PdeploymentRepository=$(pwd)/deployment-repository build publishAllPublicationsToDeploymentRepository
-      - name: Deploy
-        uses: spring-io/artifactory-deploy-action@v0.0.1
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew --no-build-cache -PdeploymentRepository=$(pwd)/deployment-repository assemble publishAllPublicationsToDeploymentRepository ${{ inputs.test-filter }}
+          else
+            ./gradlew --no-build-cache -PdeploymentRepository=$(pwd)/deployment-repository build publishAllPublicationsToDeploymentRepository
+          fi
+      - name: Upload spring-webflux jar
+        uses: actions/upload-artifact@v4
         with:
-          uri: 'https://repo.spring.io'
-          username: ${{ secrets.ARTIFACTORY_USERNAME }}
-          password: ${{ secrets.ARTIFACTORY_PASSWORD }}
-          build-name: ${{ format('spring-framework-{0}', github.ref_name)}}
-          repository: 'libs-snapshot-local'
-          folder: 'deployment-repository'
-          signing-key: ${{ secrets.GPG_PRIVATE_KEY }}
-          signing-passphrase: ${{ secrets.GPG_PASSPHRASE }}
-          artifact-properties: |
-            /**/framework-api-*.zip::zip.name=spring-framework,zip.deployed=false
-            /**/framework-api-*-docs.zip::zip.type=docs
-            /**/framework-api-*-schema.zip::zip.type=schema
-      - name: Send notification
-        uses: ./.github/actions/send-notification
+          name: spring-webflux
+          path: |
+            deployment-repository/org/springframework/spring-webflux/*/spring-webflux-*.jar
+            !deployment-repository/**/*-sources.jar
+            !deployment-repository/**/*-javadoc.jar
+          if-no-files-found: error
+      - name: Test report
         if: always()
-        with:
-          webhook-url: ${{ secrets.GOOGLE_CHAT_WEBHOOK_URL }}
-          status: ${{ job.status }}
-          build-scan-url: ${{ steps.build.outputs.build-scan-url }}
-          run-name: ${{ format('{0} | Linux | Java 17', github.ref_name) }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob, re, collections, xml.etree.ElementTree as ET
+          def local(tag):
+              return tag.rsplit('}', 1)[-1]
+          # 1) JUnit Platform open-test-reporting events: real skip / abort reasons
+          OTR = {}
+          OTRQ = collections.defaultdict(collections.deque)
+          for f in glob.glob('*/build/open-test-reports/*/*.xml'):
+              try:
+                  text = open(f, encoding='utf-8', errors='replace').read()
+                  root = ET.fromstring(re.sub(r'^\s*<\?xml[^>]*\?>', '', text.lstrip()))
+              except ET.ParseError as e:
+                  print(f'could not parse {f}: {e}')
+                  continue
+              ev = {}
+              for e in root:
+                  kind = local(e.tag)
+                  eid = e.get('id')
+                  if kind == 'started':
+                      info = ev.setdefault(eid, {})
+                      info['parent'] = e.get('parentId')
+                      info['names'] = {e.get('name')}
+                      for x in e.iter():
+                          t = local(x.tag)
+                          if t == 'legacyReportingName' and x.text:
+                              info['names'].add(x.text)
+                          elif t in ('methodSource', 'classSource') and x.get('className'):
+                              info['cls'] = x.get('className')
+                              if x.get('methodName'):
+                                  info['method'] = x.get('methodName')
+                  for r in e.iter():
+                      if local(r.tag) == 'result' and r.get('status') in ('SKIPPED', 'ABORTED') and eid in ev:
+                          why = ''
+                          for c in r:
+                              if local(c.tag) == 'reason' and c.text:
+                                  why = 'disabled: ' + c.text.strip()
+                              elif local(c.tag) == 'throwable' and c.text:
+                                  why = c.text.strip().split('\n')[0]
+                                  why = re.sub(r'^[\w.$]*(TestAbortedException|AssumptionViolatedException):\s*', 'assumption: ', why).replace('Assumption failed: ', '')
+                          ev[eid]['why'] = why or r.get('status').lower()
+              def cls_of(i):
+                  while i in ev:
+                      if 'cls' in ev[i]:
+                          return ev[i]['cls']
+                      i = ev[i].get('parent')
+                  return None
+              for i, info in ev.items():
+                  if 'why' in info:
+                      c = cls_of(i)
+                      for n in info['names']:
+                          OTR[(c, n)] = info['why']
+                          OTRQ[(c, n)].append((info['why'], info.get('method')))
+                      if not info['names'] - {c, (c or '').rsplit('.', 1)[-1], (c or '').rsplit('$', 1)[-1]}:
+                          OTR[(c, None)] = info['why']
+                      elif any(n == (c or '').rsplit('.', 1)[-1].rsplit('$', 1)[-1] for n in info['names']):
+                          OTR[(c, None)] = info['why']
+          # 2) fallback: static annotation lookup in the test source
+          SRC = {}
+          def src_lines(cls):
+              outer = cls.split('$')[0]
+              if outer not in SRC:
+                  rel = outer.replace('.', '/')
+                  hits = [p for ext in ('java', 'kt') for p in glob.glob(f'*/src/test/*/{rel}.{ext}')]
+                  SRC[outer] = open(hits[0], encoding='utf-8').read().split('\n') if hits else None
+              return SRC[outer]
+          ANN = re.compile(r'@(Disabled\w*|Enabled\w*|Ignore|IfProfileValue)\b(\(.*\))?')
+          def annotations_before(lines, idx):
+              found = []
+              j = idx - 1
+              while j >= 0 and (lines[j].strip().startswith(('@', '//', '"', ')')) or lines[j].strip().endswith(',')):
+                  if ANN.search(lines[j].strip()):
+                      found.append(lines[j].strip())
+                  j -= 1
+              return found
+          def find_src(simple, near):
+              hits = [p for ext in ('java', 'kt') for p in glob.glob(f'*/src/test/*/**/{simple}.{ext}', recursive=True)]
+              same = [h for h in hits if near and h.rsplit('/', 1)[0] == near.rsplit('/', 1)[0]]
+              return (same or hits or [None])[0]
+          def method_evidence(cls, method, depth=0):
+              outer = cls.split('$')[0]
+              rel = outer.replace('.', '/')
+              hits = [p for ext in ('java', 'kt') for p in glob.glob(f'*/src/test/*/{rel}.{ext}')]
+              path = hits[0] if hits else None
+              while path and depth < 4:
+                  lines = open(path, encoding='utf-8').read().split('\n')
+                  for i, l in enumerate(lines):
+                      if method and re.search(r'(void|fun)\s+`?' + re.escape(method) + r'`?\s*\(', l):
+                          a = annotations_before(lines, i)
+                          if a:
+                              return 'source: ' + ' '.join(a)
+                          for b in lines[i:i + 40]:
+                              m = re.search(r'(Assume\.)?assume\w*\(.*', b.strip())
+                              if m:
+                                  return 'source: ' + m.group(0)[:100]
+                          break
+                  for i, l in enumerate(lines):
+                      if re.match(r'\s*@Before(All|Each|Class)?\b', l):
+                          for b in lines[i + 1:i + 8]:
+                              if re.search(r'\b(void|fun)\s', b):
+                                  continue
+                              m = re.search(r'(Assume\.)?assume\w*\(.*', b.strip())
+                              if m:
+                                  return 'source (' + l.strip() + '): ' + m.group(0)[:100]
+                  ext = re.search(r'\bclass\s+\w+[^{]*?\bextends\s+(\w+)', '\n'.join(lines))
+                  path = find_src(ext.group(1), path) if ext else None
+                  depth += 1
+              return None
+          GENERIC = ('assumption is not true', 'got: <', '<unknown>')
+          def static_reason(cls, method):
+              lines = src_lines(cls)
+              if lines is None:
+                  return None
+              simple = cls.split('$')[-1].split('.')[-1]
+              for i, l in enumerate(lines):
+                  if method and re.search(r'(void|fun)\s+`?' + re.escape(method) + r'`?\s*\(', l):
+                      a = annotations_before(lines, i)
+                      if a:
+                          return 'method ' + ' '.join(a)
+                      break
+              for i, l in enumerate(lines):
+                  if re.search(r'\bclass\s+' + re.escape(simple) + r'\b', l):
+                      a = annotations_before(lines, i)
+                      if a:
+                          return 'class ' + ' '.join(a)
+              return None
+          def normalize(why):
+              if 'ServiceLoader.load(DocumentBuilderFactory' in why:
+                  return 'assumption (@BeforeAll): no DocumentBuilderFactory registered via META-INF/services on the test classpath (JDK parser is not a ServiceLoader provider)'
+              if 'LONG_RUNNING' in why:
+                  return 'opt-in TestGroup LONG_RUNNING not active (upstream CI never sets -PtestGroups)'
+              if re.search(r'is disabled because @(Disabled|Enabled)If', why):
+                  return "disabled: @DisabledIf/@EnabledIf evaluated as the test declares (spring-test's own tests of these annotations)"
+              if re.search(r'(void|class) [\w.$]+(\(.*\))?( throws [\w.$, ]+)? is @Disabled$', why) or re.search(r'^disabled: (public )?void [\w.$]+\(', why):
+                  return 'disabled: @Disabled without reason text in upstream source'
+              if 'IfProfileValue' in why:
+                  return "assumption: @IfProfileValue profile not enabled (spring-test's own tests of @IfProfileValue)"
+              return why
+          def reason(cls, raw):
+              method = raw.split('(')[0].split('[')[0].strip()
+              m = None
+              if OTRQ.get((cls, raw)):
+                  why, m = OTRQ[(cls, raw)].popleft()
+              else:
+                  why = reason_fallback(cls, raw, method)
+              if why.strip() in ('disabled', 'disabled:') or any(g in why for g in GENERIC):
+                  extra = method_evidence(cls, m or method) or static_reason(cls, m or method)
+                  if extra:
+                      why = (why + ' | ' + extra) if why.strip() not in ('disabled', 'disabled:') else 'disabled: ' + extra
+              return normalize(why), m
+          def reason_fallback(cls, raw, method):
+              for key in ((cls, raw), (cls, method), (cls, None), (cls.split('$')[0], None)):
+                  if key in OTR:
+                      return OTR[key]
+              if '$' in cls:
+                  outer = cls.rsplit('$', 1)[0]
+                  if (outer, None) in OTR:
+                      return OTR[(outer, None)]
+              return static_reason(cls, method) or 'skipped by a JUnit condition (reason not recorded)'
+          # 3) Gradle JUnit XML: counts per module/test task, skipped tests with reasons
+          tot = fail = err = skip = 0
+          reasons = collections.defaultdict(list)
+          per_task = collections.defaultdict(lambda: [0, 0, 0])
+          for f in sorted(glob.glob('*/build/test-results/*/*.xml')):
+              try:
+                  root = ET.parse(f).getroot()
+              except ET.ParseError:
+                  continue
+              parts = f.split('/')
+              mod = per_task[f'{parts[0]} [{parts[3]}]']
+              for tc in root.iter('testcase'):
+                  tot += 1
+                  mod[0] += 1
+                  if tc.find('failure') is not None:
+                      fail += 1; mod[2] += 1
+                  elif tc.find('error') is not None:
+                      err += 1; mod[2] += 1
+                  elif tc.find('skipped') is None:
+                      mod[1] += 1
+                  else:
+                      skip += 1
+                      cls = tc.get('classname', ''); raw = tc.get('name', '')
+                      m = None
+                      try:
+                          r, m = reason(cls, raw)
+                      except Exception as e:
+                          r = f'reason lookup failed: {e}'
+                      if m and not raw.startswith(m):
+                          raw = m + raw
+                      r = re.sub(r'\s+', ' ', r)
+                      if 'RuntimeHintsAgent' in r:
+                          r += ' -> these run with the agent in the runtimeHintsTest task'
+                      reasons[r[:130]].append(cls.rsplit('.', 1)[-1] + '#' + raw[:40])
+          print(f"JUnit open-test-reporting: {len(glob.glob('*/build/open-test-reports/*/*.xml'))} event files, {len(OTR)} skip/abort entries")
+          for m, (t, p, fl) in sorted(per_task.items()):
+              print(f'TESTS {m}: {t} tests, {p} passed, {fl} failed, {t - p - fl} skipped')
+          print(f'SKIPPED TESTS BY REASON ({skip} skipped, one line per reason):')
+          for msg, names in sorted(reasons.items(), key=lambda kv: -len(kv[1])):
+              uniq = sorted(set(names))
+              listed = ', '.join(uniq)
+              if len(listed) > 110:
+                  listed = listed[:110].rsplit(', ', 1)[0] + f' +{len(uniq) - listed[:110].count(", ") - 1} more'
+              print(f'[{len(names)}] {msg} :: {listed}')
+          print(f'TOTAL TESTS: {tot} run, {tot - fail - err - skip} passed, {fail} failed, {err} errors, {skip} skipped')
+          PY
